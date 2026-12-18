@@ -260,6 +260,25 @@ impl FontLibrary {
             .and_then(|f| f.handle().cloned())
     }
 
+    /// Distance from line top to the shared baseline, in device pixels.
+    /// A fallback face contributes glyph bearings, not its own line box.
+    pub fn primary_ascent_px(&self, size: u16) -> Option<i16> {
+        #[cfg(target_os = "macos")]
+        let ascent =
+            macos::font_metrics(&self.ct_font(FONT_ID_REGULAR)?, size as f32).ascent;
+        #[cfg(not(target_os = "macos"))]
+        let ascent = {
+            let (data, offset, key) = self.inner.read().get_data(&FONT_ID_REGULAR)?;
+            let font = swash::FontRef {
+                data: data.as_ref(),
+                offset,
+                key,
+            };
+            font.metrics(&[]).scale(size as f32).ascent
+        };
+        Some(ascent.round() as i16)
+    }
+
     /// Resolve a PostScript name back to Rio's `font_id`. Returns
     /// `None` when the library doesn't hold a font with that name.
     pub fn font_id_for_postscript_name(&self, name: &str) -> Option<usize> {

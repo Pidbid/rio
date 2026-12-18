@@ -10,7 +10,8 @@ use crate::context::ContextManager;
 use crate::renderer::helpers::spring::Spring;
 use rio_backend::event::{EventProxy, ProgressReport, ProgressState};
 use rio_backend::sugarloaf::text::DrawOpts;
-use rio_backend::sugarloaf::{Attributes, Sugarloaf};
+use rio_backend::sugarloaf::Sugarloaf;
+use rio_unicode::grapheme::GraphemeIndices;
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
@@ -32,11 +33,9 @@ const TAB_PADDING_X: f32 = 27.0;
 const TAB_GAP: f32 = 6.0;
 const TAB_INSET_Y: f32 = 7.0;
 const TAB_RADIUS: f32 = 6.0;
-const TITLE_ELLIPSIS: char = '…';
+const TITLE_ELLIPSIS: &str = "…";
 /// Bell dot for tabs that rang while in the background, and the gap
-/// between it and the tab title. A dot, not a glyph: the UI text layer
-/// resolves one font per run, so a bell glyph exists only where an
-/// emoji font is installed and resolvable, while a dot renders
+/// between it and the tab title. A dot needs no font and renders
 /// identically everywhere. Drawn at rect order 1: the tab backgrounds
 /// are submitted at order 0 AFTER the title pass, so a same-order dot
 /// would be painted over and invisible in every multi-tab strip.
@@ -110,18 +109,20 @@ fn fit_title_to_width<'a>(
     title: &'a str,
     max_width: f32,
 ) -> Cow<'a, str> {
-    let attrs = Attributes::default();
-    fit_title_with_widths(title, max_width, |c| {
-        sugarloaf.char_advance(c, attrs, TITLE_FONT_SIZE)
-    })
+    let opts = DrawOpts {
+        font_size: TITLE_FONT_SIZE,
+        ..DrawOpts::default()
+    };
+    let ui = sugarloaf.text_mut();
+    fit_title_with_widths(title, max_width, |cluster| ui.measure(cluster, &opts))
 }
 
 fn fit_title_with_widths<'a>(
     title: &'a str,
     max_width: f32,
-    mut char_width: impl FnMut(char) -> f32,
+    mut width: impl FnMut(&str) -> f32,
 ) -> Cow<'a, str> {
-    let suffix_width = char_width(TITLE_ELLIPSIS);
+    let suffix_width = width(TITLE_ELLIPSIS);
 
     // `truncate_ix` tracks the last byte offset at which the prefix so
     // far still has room for the suffix. Updated before adding the next
@@ -129,15 +130,15 @@ fn fit_title_with_widths<'a>(
     // where to cut.
     let mut accumulated: f32 = 0.0;
     let mut truncate_ix: usize = 0;
-    for (ix, c) in title.char_indices() {
+    for (ix, cluster) in GraphemeIndices::new(title) {
         if accumulated + suffix_width <= max_width {
             truncate_ix = ix;
         }
-        accumulated += char_width(c);
+        accumulated += width(cluster);
         if accumulated > max_width {
-            let mut out = String::with_capacity(truncate_ix + TITLE_ELLIPSIS.len_utf8());
+            let mut out = String::with_capacity(truncate_ix + TITLE_ELLIPSIS.len());
             out.push_str(&title[..truncate_ix]);
-            out.push(TITLE_ELLIPSIS);
+            out.push_str(TITLE_ELLIPSIS);
             return Cow::Owned(out);
         }
     }
@@ -952,9 +953,6 @@ impl Island {
                 ..DrawOpts::default()
             };
 
-            // The bell mark is its own text run: the UI text layer resolves
-            // a single font per draw from the run's first char, so gluing it
-            // onto the title would shape the whole title in the emoji font.
             let bell = context_manager.bell(tab_index);
             let bell_width = if bell { BELL_DOT_SIZE + BELL_GAP } else { 0.0 };
 
@@ -1936,12 +1934,12 @@ mod tests {
     }
 
     /// Each char = 1.0 wide, including the ellipsis. Easy arithmetic.
-    fn fixed_unit_width(_c: char) -> f32 {
+    fn fixed_unit_width(_cluster: &str) -> f32 {
         1.0
     }
 
-    fn rendered_width(s: &str, char_width: impl FnMut(char) -> f32) -> f32 {
-        s.chars().map(char_width).sum()
+    fn rendered_width(s: &str, width: impl FnMut(&str) -> f32) -> f32 {
+        rio_unicode::grapheme::Graphemes::new(s).map(width).sum()
     }
 
     #[test]
@@ -1994,7 +1992,7 @@ mod tests {
         // ix=1 x: 2+1 ≤ 4 → truncate_ix=1; accum→3
         // ix=2 W: 3+1 ≤ 4 → truncate_ix=2; accum→5; 5>4 → cut.
         // Output: title[..2] + "…" = "Wx…", width 2+1+1 = 4 ≤ 4 ✓
-        let widths = |c: char| if c == 'W' { 2.0 } else { 1.0 };
+        let widths = |c: &str| if c == "W" { 2.0 } else { 1.0 };
         let out = fit_title_with_widths("WxWxW", 4.0, widths);
         assert_eq!(out, "Wx…");
         assert!(rendered_width(&out, widths) <= 4.0);
@@ -2005,10 +2003,17 @@ mod tests {
         // Each emoji/char = 2.0 wide; ellipsis = 2.0.
         // Title "🎟🎟🎟" = 6.0. Budget 4.0 → one emoji + "…" = 4.0 ≤ 4 ✓.
         // Crucial: the byte index we cut at must be on a UTF-8 boundary.
-        let w = |_c: char| 2.0;
+        let w = |_c: &str| 2.0;
         let out = fit_title_with_widths("🎟🎟🎟", 4.0, w);
         assert_eq!(out, "🎟…");
         assert!(out.chars().count() == 2, "{out:?} should be 2 graphemes");
+    }
+
+    #[test]
+    fn title_truncation_keeps_agent_icon_intact() {
+        let title = "\u{1f469}\u{200d}\u{1f4bb}ABC";
+        let out = fit_title_with_widths(title, 2.0, fixed_unit_width);
+        assert_eq!(out, "\u{1f469}\u{200d}\u{1f4bb}…");
     }
 
     #[test]

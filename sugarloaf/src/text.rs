@@ -4,7 +4,9 @@
 // LICENSE file in the root directory of this source tree.
 
 use crate::font::FontLibrary;
+use rio_unicode::grapheme::GraphemeIndices;
 use rustc_hash::FxHashMap;
+use std::sync::Arc;
 
 // `pos` is **pixel-space top-left** of the glyph's text bounding box.
 // `bearings.x` shifts it right to the glyph bitmap's left edge;
@@ -152,12 +154,12 @@ pub struct Text {
     instances: Vec<TextInstance>,
     scale_factor: f32,
     font_library: FontLibrary,
-    font_resolve: FxHashMap<(char, u8), (u32, bool)>,
+    font_resolve: FxHashMap<(char, u8), u32>,
     synthesis_cache: FxHashMap<u32, (bool, bool)>,
     #[cfg(not(target_os = "macos"))]
     wght_variation_cache: FxHashMap<u32, Option<f32>>,
-    ascent_cache: FxHashMap<(u32, u16), i16>,
-    shape_cache: FxHashMap<u64, ShapedRun>,
+    ascent_cache: FxHashMap<u16, i16>,
+    shape_cache: FxHashMap<u64, Arc<ShapedRun>>,
 
     #[cfg(target_os = "macos")]
     handle_cache: FxHashMap<u32, crate::font::macos::FontHandle>,
@@ -244,49 +246,64 @@ impl Text {
     /// Draw `text` at logical top-left `(x, y)` with `opts`. Returns
     /// rendered width in **logical** pixels.
     pub fn draw(&mut self, x: f32, y: f32, text: &str, opts: &DrawOpts) -> f32 {
-        if text.is_empty() {
-            return 0.0;
-        }
-        let Some(shaped) = self.shape_for(text, opts) else {
-            return 0.0;
-        };
-        let width_px = shaped_width(&shaped);
-        self.emit_instances(x, y, &shaped, opts);
-        width_px / self.scale_factor
+        self.layout(text, opts, Some((x, y)))
     }
 
-    /// Measure `text` under `opts` without recording a draw. Returns
-    /// logical-pixel width.
+    /// Measure with exactly the same run boundaries as drawing.
     pub fn measure(&mut self, text: &str, opts: &DrawOpts) -> f32 {
+        self.layout(text, opts, None)
+    }
+
+    fn layout(&mut self, text: &str, opts: &DrawOpts, origin: Option<(f32, f32)>) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
-        self.shape_for(text, opts)
-            .map(|r| shaped_width(&r) / self.scale_factor)
-            .unwrap_or(0.0)
+        let flags = u8::from(opts.bold) | (u8::from(opts.italic) << 1);
+        let mut width = 0.0;
+        let mut append = |ui: &mut Self, span: &str, id| {
+            if let Some(run) = ui.shape_for(span, opts, id, flags) {
+                if let Some((x, y)) = origin {
+                    ui.emit_instances(x + width / ui.scale_factor, y, &run, opts);
+                }
+                width += shaped_width(&run);
+            }
+        };
+        if let Some(id) = opts.font_id {
+            append(self, text, id as u32);
+        } else {
+            // Keep combining marks, variation selectors and ZWJ sequences
+            // together, and preserve ligatures within each same-face run.
+            let mut start = 0;
+            let mut font = None;
+            for (offset, cluster) in GraphemeIndices::new(text) {
+                let id = self.resolve_face(cluster.chars().next().unwrap(), flags);
+                if let Some(prev) = font {
+                    if prev != id {
+                        append(self, &text[start..offset], prev);
+                        start = offset;
+                    }
+                }
+                font = Some(id);
+            }
+            if let Some(id) = font {
+                append(self, &text[start..], id);
+            }
+        }
+        width / self.scale_factor
     }
 
-    fn shape_for(&mut self, text: &str, opts: &DrawOpts) -> Option<ShapedRun> {
+    fn resolve_face(&mut self, first_ch: char, style_flags: u8) -> u32 {
         use crate::{Attributes, SpanStyle, Stretch, Style as FontStyle, Weight};
-
-        let scaled = opts.font_size * self.scale_factor;
-        let size_bucket = (scaled * 4.0).round().clamp(0.0, u16::MAX as f32) as u16;
-        let size_u16 = scaled.round().clamp(1.0, u16::MAX as f32) as u16;
-        let style_flags =
-            (if opts.bold { 1u8 } else { 0 }) | (if opts.italic { 2u8 } else { 0 });
-
-        let first_ch = text.chars().next()?;
-        let (font_id, _is_emoji) = match self.font_resolve.entry((first_ch, style_flags))
-        {
+        match self.font_resolve.entry((first_ch, style_flags)) {
             std::collections::hash_map::Entry::Occupied(e) => *e.get(),
             std::collections::hash_map::Entry::Vacant(e) => {
                 let mut ss = SpanStyle::default();
-                let weight = if opts.bold {
+                let weight = if style_flags & 1 != 0 {
                     Weight::BOLD
                 } else {
                     Weight::NORMAL
                 };
-                let fstyle = if opts.italic {
+                let fstyle = if style_flags & 2 != 0 {
                     FontStyle::Italic
                 } else {
                     FontStyle::Normal
@@ -294,12 +311,21 @@ impl Text {
                 ss.font_attrs = Attributes::new(Stretch::NORMAL, weight, fstyle);
                 let resolved =
                     self.font_library.resolve_font_for_char(first_ch, &ss, None);
-                let v = (resolved.0 as u32, resolved.1);
-                e.insert(v);
-                v
+                *e.insert(resolved.0 as u32)
             }
-        };
-        let font_id = opts.font_id.map(|id| id as u32).unwrap_or(font_id);
+        }
+    }
+
+    fn shape_for(
+        &mut self,
+        text: &str,
+        opts: &DrawOpts,
+        font_id: u32,
+        style_flags: u8,
+    ) -> Option<Arc<ShapedRun>> {
+        let scaled = opts.font_size * self.scale_factor;
+        let size_bucket = (scaled * 4.0).round().clamp(0.0, u16::MAX as f32) as u16;
+        let size_u16 = scaled.round().clamp(1.0, u16::MAX as f32) as u16;
 
         let hash = shape_hash(font_id, size_bucket, style_flags, text);
         if let Some(entry) = self.shape_cache.get(&hash) {
@@ -316,8 +342,14 @@ impl Text {
             }
         };
 
+        let ascent_px = match self.ascent_cache.entry(size_u16) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                *e.insert(self.font_library.primary_ascent_px(size_u16)?)
+            }
+        };
         #[cfg(target_os = "macos")]
-        let (glyphs, ascent_px) = {
+        let glyphs = {
             let handle = match self.handle_cache.entry(font_id) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut().clone(),
                 std::collections::hash_map::Entry::Vacant(e) => {
@@ -326,13 +358,6 @@ impl Text {
                     h
                 }
             };
-            let ascent_px = *self
-                .ascent_cache
-                .entry((font_id, size_bucket))
-                .or_insert_with(|| {
-                    let m = crate::font::macos::font_metrics(&handle, size_u16 as f32);
-                    m.ascent.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
-                });
             let ct_glyphs =
                 crate::font::macos::shape_text(&handle, text, size_u16 as f32);
             let glyphs: Vec<ShapedGlyph> = ct_glyphs
@@ -345,11 +370,11 @@ impl Text {
                     cluster: g.cluster,
                 })
                 .collect();
-            (glyphs, ascent_px)
+            glyphs
         };
 
         #[cfg(not(target_os = "macos"))]
-        let (glyphs, ascent_px, wght_variation) = {
+        let (glyphs, wght_variation) = {
             use swash::FontRef;
             use swash::Setting;
 
@@ -388,19 +413,6 @@ impl Text {
                 None => &[],
             };
 
-            // Ascent — via swash metrics scaled to device-px size.
-            // `metrics` wants normalized variation coords (`&[i16]`),
-            // not `&[Setting<f32>]`. Variations barely affect vertical
-            // metrics in practice, so pass `&[]` here — same pattern
-            // every other `metrics()` call in the crate uses.
-            let ascent_px = *self
-                .ascent_cache
-                .entry((font_id, size_bucket))
-                .or_insert_with(|| {
-                    let m = font_ref.metrics(&[]).scale(size_u16 as f32);
-                    m.ascent.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
-                });
-
             // Shape with swash. Flatten clusters to a Vec<ShapedGlyph>
             // with UTF-8 byte offset as `cluster`.
             let mut shaper = self
@@ -423,10 +435,10 @@ impl Text {
                     });
                 }
             });
-            (glyphs, ascent_px, wght)
+            (glyphs, wght)
         };
 
-        let run = ShapedRun {
+        let run = Arc::new(ShapedRun {
             font_id,
             size_u16,
             size_bucket,
@@ -436,7 +448,7 @@ impl Text {
             wght_variation,
             ascent_px,
             glyphs,
-        };
+        });
         self.shape_cache.insert(hash, run.clone());
         Some(run)
     }

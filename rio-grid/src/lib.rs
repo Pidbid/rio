@@ -1315,7 +1315,7 @@ pub struct GridGlyphRasterizer {
     /// across panes; the duplication is cheap (a few bytes per
     /// (char, route) pair) compared to the cost of mis-rendering.
     font_resolve: FxHashMap<(char, u8, usize), (u32, bool)>,
-    ascent_cache: FxHashMap<(u32, u16), i16>,
+    ascent_cache: FxHashMap<u16, i16>,
     /// Atlas ids for Glyph Protocol rasterisations.
     custom_glyph_ids: CustomGlyphIds,
     /// `(should_embolden, should_italicize)` per font_id. Read from
@@ -1666,17 +1666,15 @@ fn run_cache_put(buckets: &mut [Vec<RunCacheEntry>], entry: RunCacheEntry) {
 
 // Platform-specific shape + ascent helpers
 
-/// Shape a single run on macOS via CoreText and populate
-/// `out.ascent_px` as a side effect via the rasterizer's cache.
+/// Shape a single run on macOS via CoreText.
 /// Returns the glyph list if the handle is available.
 #[cfg(target_os = "macos")]
 fn shape_run_ct(
     rasterizer: &mut GridGlyphRasterizer,
     font_id: u32,
     size_u16: u16,
-    size_bucket: u16,
     font_library: &FontLibrary,
-) -> Option<(Vec<ShapedGlyph>, i16)> {
+) -> Option<Vec<ShapedGlyph>> {
     let (_, features) = rasterizer.library_settings(font_library);
     let handle = match rasterizer.handle_cache.entry(font_id) {
         std::collections::hash_map::Entry::Occupied(e) => e.into_mut().clone(),
@@ -1695,16 +1693,6 @@ fn shape_run_ct(
             h
         }
     };
-    let ascent_px = *rasterizer
-        .ascent_cache
-        .entry((font_id, size_bucket))
-        .or_insert_with(|| {
-            let m = rio_backend::sugarloaf::font::macos::font_metrics(
-                &handle,
-                size_u16 as f32,
-            );
-            rounded_ascent_px(m.ascent)
-        });
     let ct_glyphs = rio_backend::sugarloaf::font::macos::shape_text_utf16(
         &handle,
         &rasterizer.run_utf16_scratch,
@@ -1720,20 +1708,17 @@ fn shape_run_ct(
             cluster: g.cluster,
         })
         .collect();
-    Some((glyphs, ascent_px))
+    Some(glyphs)
 }
 
-/// Shape a single run on non-macOS via swash. Populates
-/// `rasterizer.ascent_cache` + `rasterizer.font_data_cache` as a side
-/// effect.
+/// Shape a single run on non-macOS via swash.
 #[cfg(not(target_os = "macos"))]
 fn shape_run_swash(
     rasterizer: &mut GridGlyphRasterizer,
     font_id: u32,
     size_u16: u16,
-    size_bucket: u16,
     font_library: &FontLibrary,
-) -> Option<(Vec<ShapedGlyph>, i16)> {
+) -> Option<Vec<ShapedGlyph>> {
     use rio_backend::sugarloaf::swash::{FontRef, Setting};
 
     let (_, features) = rasterizer.library_settings(font_library);
@@ -1756,14 +1741,6 @@ fn shape_run_swash(
         offset: font_entry.1,
         key: font_entry.2,
     };
-
-    let ascent_px = *rasterizer
-        .ascent_cache
-        .entry((font_id, size_bucket))
-        .or_insert_with(|| {
-            let m = font_ref.metrics(&[]).scale(size_u16 as f32);
-            rounded_ascent_px(m.ascent)
-        });
 
     const WGHT_TAG: u32 = u32::from_be_bytes(*b"wght");
     let wght_var = wght.map(|v| Setting {
@@ -1791,7 +1768,7 @@ fn shape_run_swash(
             });
         }
     });
-    Some((glyphs, ascent_px))
+    Some(glyphs)
 }
 
 // Emission
@@ -1807,28 +1784,16 @@ fn shape_cached(
     hash: u64,
     font_id: u32,
     size_u16: u16,
-    size_bucket: u16,
     font_library: &FontLibrary,
 ) -> Option<(i16, f32)> {
+    let ascent_px = primary_ascent_px(rasterizer, font_library, size_u16)?;
     if let Some(entry) = run_cache_get(&mut rasterizer.run_cache, hash) {
-        // Cache hit: advance stored, ascent in its own cache.
-        let advance = entry.advance;
-        return Some((
-            rasterizer
-                .ascent_cache
-                .get(&(font_id, size_bucket))
-                .copied()
-                .unwrap_or(0),
-            advance,
-        ));
+        return Some((ascent_px, entry.advance));
     }
     #[cfg(target_os = "macos")]
-    let shaped_opt =
-        shape_run_ct(rasterizer, font_id, size_u16, size_bucket, font_library);
+    let glyphs = shape_run_ct(rasterizer, font_id, size_u16, font_library)?;
     #[cfg(not(target_os = "macos"))]
-    let shaped_opt =
-        shape_run_swash(rasterizer, font_id, size_u16, size_bucket, font_library);
-    let (glyphs, ascent_px) = shaped_opt?;
+    let glyphs = shape_run_swash(rasterizer, font_id, size_u16, font_library)?;
     let advance: f32 = glyphs.iter().map(|g| g.advance).sum();
     run_cache_put(
         &mut rasterizer.run_cache,
@@ -2014,9 +1979,7 @@ pub fn build_row_fg<P: GridPalette>(
                 cell_h,
                 color,
                 custom_glyph_room(row, x, cols),
-                |rasterizer| {
-                    primary_ascent_px(rasterizer, font_library, size_u16, size_bucket)
-                },
+                |rasterizer| primary_ascent_px(rasterizer, font_library, size_u16),
             ) {
                 // A registered glyph's render span can overflow into
                 // the next cell: like a wide glyph, drop it while the
@@ -2303,15 +2266,9 @@ pub fn build_row_fg<P: GridPalette>(
         rasterizer.run_hasher.write_u16(size_bucket);
         let hash = rasterizer.run_hasher.finish();
 
-        // Shape (cached) and capture ascent for this (font_id, size).
-        let Some((ascent_px, _)) = shape_cached(
-            rasterizer,
-            hash,
-            font_id,
-            size_u16,
-            size_bucket,
-            font_library,
-        ) else {
+        let Some((ascent_px, _)) =
+            shape_cached(rasterizer, hash, font_id, size_u16, font_library)
+        else {
             x = end;
             continue;
         };
@@ -2595,14 +2552,8 @@ fn shape_preedit_text(
     rasterizer.run_hasher.write_u16(size_bucket);
     let hash = rasterizer.run_hasher.finish();
 
-    let (ascent_px, advance) = shape_cached(
-        rasterizer,
-        hash,
-        font_id,
-        size_u16,
-        size_bucket,
-        font_library,
-    )?;
+    let (ascent_px, advance) =
+        shape_cached(rasterizer, hash, font_id, size_u16, font_library)?;
     Some((hash, ascent_px, advance))
 }
 
@@ -3025,42 +2976,16 @@ fn ensure_glyph_by_id(
     Some((key, slot, is_color))
 }
 
-/// A font's ascent as the whole pixels the grid places text by.
-#[inline]
-fn rounded_ascent_px(ascent: f32) -> i16 {
-    ascent.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
-}
-
-/// The primary font's ascent at this size: where text sits in the cell.
 fn primary_ascent_px(
     rasterizer: &mut GridGlyphRasterizer,
     font_library: &FontLibrary,
-    size_u16: u16,
-    size_bucket: u16,
+    size: u16,
 ) -> Option<i16> {
-    let font_id = rio_backend::sugarloaf::font::FONT_ID_REGULAR;
-    let key = (font_id as u32, size_bucket);
-    if let Some(ascent) = rasterizer.ascent_cache.get(&key) {
-        return Some(*ascent);
+    if let Some(&ascent) = rasterizer.ascent_cache.get(&size) {
+        return Some(ascent);
     }
-    #[cfg(target_os = "macos")]
-    let ascent = rio_backend::sugarloaf::font::macos::font_metrics(
-        &font_library.ct_font(font_id)?,
-        size_u16 as f32,
-    )
-    .ascent;
-    #[cfg(not(target_os = "macos"))]
-    let ascent = {
-        let data = font_library.inner.read().get_data(&font_id)?;
-        let font = rio_backend::sugarloaf::swash::FontRef {
-            data: data.0.as_ref(),
-            offset: data.1,
-            key: data.2,
-        };
-        font.metrics(&[]).scale(size_u16 as f32).ascent
-    };
-    let ascent = rounded_ascent_px(ascent);
-    rasterizer.ascent_cache.insert(key, ascent);
+    let ascent = font_library.primary_ascent_px(size)?;
+    rasterizer.ascent_cache.insert(size, ascent);
     Some(ascent)
 }
 
