@@ -122,6 +122,7 @@ pub struct VulkanRenderer {
     /// 1-instance vertex buffer (`image_bg_vertex_buffers`).
     image_instance_buffers: [Option<VulkanBuffer>; FRAMES_IN_FLIGHT],
     image_instance_capacity: [usize; FRAMES_IN_FLIGHT],
+    pub(super) frame_images: [FrameImages; FRAMES_IN_FLIGHT],
     /// Dedicated single-instance vertex buffer for the background
     /// image (one per slot). Kept separate so the bg draw never
     /// collides with kitty placement slots — same pattern as the
@@ -298,6 +299,7 @@ impl VulkanRenderer {
             image_uniform_buffers,
             image_instance_buffers: std::array::from_fn(|_| None),
             image_instance_capacity: [0; FRAMES_IN_FLIGHT],
+            frame_images: std::array::from_fn(|_| FrameImages::default()),
             image_bg_vertex_buffers,
             image_sampler,
         }
@@ -394,12 +396,14 @@ impl VulkanRenderer {
     /// Pre-binds the uniform set + image pipeline once, then loops
     /// per-image just to update the texture descriptor + vertex
     /// buffer offset.
-    pub fn render_image_overlays(
+    pub(super) fn render_image_overlays(
         &mut self,
         cmd: vk::CommandBuffer,
         slot: usize,
         viewport: [f32; 2],
         draws: &[(vk::DescriptorSet, ImageInstance)],
+        first: usize,
+        total: usize,
     ) {
         if draws.is_empty() {
             return;
@@ -420,12 +424,12 @@ impl VulkanRenderer {
             std::ptr::write(dst, globals);
         }
 
-        // Grow the per-slot kitty/sixel instance buffer if needed.
-        let count = draws.len();
+        assert!(first <= total && draws.len() <= total - first);
+        // Reserve both layers before recording either draw. Reallocating
+        // or overwriting the first layer's range would invalidate its draw.
         let stride = std::mem::size_of::<ImageInstance>();
-        let needed_bytes = count * stride;
-        if count > self.image_instance_capacity[slot] {
-            let new_cap = count.next_power_of_two().max(16);
+        if total > self.image_instance_capacity[slot] {
+            let new_cap = total.next_power_of_two().max(16);
             self.image_instance_buffers[slot] = Some(allocate_host_visible_buffer_raw(
                 &self.shared,
                 (new_cap * stride) as u64,
@@ -438,7 +442,7 @@ impl VulkanRenderer {
             // Write instances contiguously, ordered the same as `draws`.
             let dst = buf.as_mut_ptr() as *mut ImageInstance;
             for (i, (_set, inst)) in draws.iter().enumerate() {
-                std::ptr::write(dst.add(i), *inst);
+                std::ptr::write(dst.add(first + i), *inst);
             }
         }
 
@@ -467,14 +471,13 @@ impl VulkanRenderer {
                     &[*texture_set],
                     &[],
                 );
-                let byte_offset = (i * stride) as u64;
+                let byte_offset = ((first + i) * stride) as u64;
                 self.shared.cmd_bind_vertex_buffers(
                     cmd,
                     0,
                     &[buf.handle()],
                     &[byte_offset],
                 );
-                let _ = needed_bytes; // shut up unused warning
                 self.shared.cmd_draw(cmd, 4, 1, 0, 0);
             }
         }
@@ -665,8 +668,9 @@ pub fn cmd_acquire_image_for_rendering(
     image: vk::Image,
 ) {
     unsafe {
+        // Match the image_available wait in present_frame (Rio PR #2168).
         let barrier = vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
             .src_access_mask(vk::AccessFlags2::empty())
             .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
             .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
@@ -1342,16 +1346,35 @@ pub struct VulkanImageTexture {
     shared: Arc<VkShared>,
 }
 
-impl VulkanImageTexture {
-    /// Synchronously upload `pixels` (RGBA8) into a fresh device-local
-    /// image, transition to `SHADER_READ_ONLY_OPTIMAL`, and create a
-    /// descriptor set bound to (image_view, sampler).
-    ///
-    /// The submit-and-wait is the right choice for one-shot uploads
-    /// (background image, set once at config-load). Per-frame upload
-    /// paths (kitty graphics) want a different code path that
-    /// piggy-backs on the per-frame command buffer.
-    pub fn upload_rgba(
+/// Cache entries may be evicted before the last GPU read finishes.
+pub(super) struct StagedTexture {
+    pub(super) texture: Arc<VulkanImageTexture>,
+    pending: Option<VulkanBuffer>,
+}
+
+#[derive(Default)]
+pub(super) struct FrameImages {
+    textures: Vec<Arc<VulkanImageTexture>>,
+    uploads: Vec<VulkanBuffer>,
+}
+
+impl FrameImages {
+    pub(super) fn retire(&mut self) {
+        self.textures.clear();
+        self.uploads.clear();
+    }
+
+    pub(super) fn prepare(&mut self, cmd: vk::CommandBuffer, entry: &mut StagedTexture) {
+        if let Some(staging) = entry.pending.take() {
+            entry.texture.record_copy(cmd, staging.handle());
+            self.uploads.push(staging);
+        }
+        self.textures.push(Arc::clone(&entry.texture));
+    }
+}
+
+impl StagedTexture {
+    pub(super) fn new(
         ctx: &VulkanContext,
         pixels: &[u8],
         width: u32,
@@ -1359,9 +1382,6 @@ impl VulkanImageTexture {
         descriptor_set_layout: vk::DescriptorSetLayout,
         sampler: vk::Sampler,
     ) -> Self {
-        let shared = ctx.shared().clone();
-        let device = &shared.raw;
-
         // `R8G8B8A8_SRGB` (vs `R8G8B8A8_UNORM`) tells the GPU to
         // sRGB-decode bytes at sample time. With bilinear filtering
         // enabled on the sampler this means interpolation happens in
@@ -1377,6 +1397,7 @@ impl VulkanImageTexture {
 
         // Staging buffer.
         let staging_size = (width as usize) * (height as usize) * 4;
+        assert_eq!(pixels.len(), staging_size, "expected tightly packed RGBA8");
         let staging = ctx.allocate_host_visible_buffer(
             staging_size as u64,
             vk::BufferUsageFlags::TRANSFER_SRC,
@@ -1389,10 +1410,20 @@ impl VulkanImageTexture {
             );
         }
 
-        // One-shot transfer: barrier → copy → barrier.
-        let img_handle = image.handle();
-        let staging_handle = staging.handle();
-        ctx.submit_oneshot(|cmd| unsafe {
+        let texture = VulkanImageTexture::new(image, descriptor_set_layout, sampler);
+        Self {
+            texture: Arc::new(texture),
+            pending: Some(staging),
+        }
+    }
+}
+
+impl VulkanImageTexture {
+    fn record_copy(&self, cmd: vk::CommandBuffer, staging_handle: vk::Buffer) {
+        let device = &self.shared.raw;
+        let img_handle = self.image.handle();
+        let (width, height) = (self.image.width, self.image.height);
+        unsafe {
             let to_dst = vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
                 .src_access_mask(vk::AccessFlags2::empty())
@@ -1457,9 +1488,16 @@ impl VulkanImageTexture {
             let barriers = [to_read];
             let dep = vk::DependencyInfo::default().image_memory_barriers(&barriers);
             device.cmd_pipeline_barrier2(cmd, &dep);
-        });
-        // Staging buffer drops here — submit_oneshot already waited.
+        }
+    }
 
+    fn new(
+        image: VulkanImage,
+        descriptor_set_layout: vk::DescriptorSetLayout,
+        sampler: vk::Sampler,
+    ) -> Self {
+        let shared = image.shared.clone();
+        let device = &shared.raw;
         // Per-image descriptor pool + set.
         let pool_sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,

@@ -105,7 +105,6 @@ pub const FRAMES_IN_FLIGHT: usize = 3;
 /// the *next* owner knows the GPU is done with this slot's resources.
 struct FrameSync {
     image_available: vk::Semaphore,
-    render_finished: vk::Semaphore,
     in_flight: vk::Fence,
     cmd_pool: vk::CommandPool,
     cmd_buffer: vk::CommandBuffer,
@@ -132,6 +131,9 @@ pub struct VulkanContext {
     swapchain_color_space: vk::ColorSpaceKHR,
     swapchain_format: vk::Format,
     swapchain_images: Vec<vk::Image>,
+    // A submit fence does not prove that presentation consumed its wait.
+    // Reuse the semaphore only when we reacquire the corresponding image.
+    render_finished: Vec<vk::Semaphore>,
     swapchain_views: Vec<vk::ImageView>,
     swapchain: vk::SwapchainKHR,
     swapchain_loader: khr::swapchain::Device,
@@ -256,6 +258,7 @@ impl VulkanContext {
         );
 
         let frames = create_frames(&device, queue_family_index);
+        let render_finished = present_semaphores(&device, swapchain_images.len());
 
         // f16 = Vulkan's VK_KHR_shader_float16_int8 feature. Probe at
         // device creation time in a follow-up; for the MVP we report
@@ -290,6 +293,7 @@ impl VulkanContext {
             needs_recreate: false,
             frame_index: 0,
             frames,
+            render_finished,
             swapchain_extent,
             swapchain_color_space,
             swapchain_format,
@@ -359,6 +363,10 @@ impl VulkanContext {
         self.swapchain_format = format;
         self.swapchain_color_space = color_space;
         self.swapchain_extent = extent;
+        for semaphore in self.render_finished.drain(..) {
+            unsafe { self.shared.destroy_semaphore(semaphore, None) };
+        }
+        self.render_finished = present_semaphores(&self.shared.raw, images.len());
         self.swapchain_images = images;
         self.swapchain_views = views;
         self.needs_recreate = false;
@@ -449,7 +457,7 @@ impl VulkanContext {
 
             let wait_semaphores = [sync.image_available];
             let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-            let signal_semaphores = [sync.render_finished];
+            let signal_semaphores = [self.render_finished[frame.image_index as usize]];
             let cmd_buffers = [sync.cmd_buffer];
             let submit = vk::SubmitInfo::default()
                 .wait_semaphores(&wait_semaphores)
@@ -538,64 +546,6 @@ impl VulkanContext {
     #[inline]
     pub fn pipeline_cache(&self) -> vk::PipelineCache {
         self.pipeline_cache
-    }
-
-    /// Run `record` against a transient command buffer, submit it,
-    /// wait for completion. Used for one-shot transfer work that
-    /// can't piggy-back on the per-frame command buffer (atlas /
-    /// image / texture uploads triggered from outside the render
-    /// loop, where there's no live `cmd` to append to).
-    ///
-    /// Allocates a fresh `vk::CommandPool` + `vk::Fence` per call
-    /// and tears them down at the end. Cheap (microseconds) compared
-    /// to the actual GPU transfer; not a hot path.
-    pub fn submit_oneshot<F: FnOnce(vk::CommandBuffer)>(&self, record: F) {
-        unsafe {
-            let pool_info = vk::CommandPoolCreateInfo::default()
-                .queue_family_index(self.queue_family_index)
-                .flags(vk::CommandPoolCreateFlags::TRANSIENT);
-            let pool = self
-                .shared
-                .create_command_pool(&pool_info, None)
-                .expect("create_command_pool(oneshot)");
-
-            let alloc = vk::CommandBufferAllocateInfo::default()
-                .command_pool(pool)
-                .level(vk::CommandBufferLevel::PRIMARY)
-                .command_buffer_count(1);
-            let cmd = self
-                .shared
-                .allocate_command_buffers(&alloc)
-                .expect("allocate_command_buffers(oneshot)")[0];
-
-            let begin = vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            self.shared
-                .begin_command_buffer(cmd, &begin)
-                .expect("begin_command_buffer(oneshot)");
-
-            record(cmd);
-
-            self.shared
-                .end_command_buffer(cmd)
-                .expect("end_command_buffer(oneshot)");
-
-            let fence = self
-                .shared
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-                .expect("create_fence(oneshot)");
-            let cmds = [cmd];
-            let submit = vk::SubmitInfo::default().command_buffers(&cmds);
-            self.shared
-                .queue_submit(self.queue, &[submit], fence)
-                .expect("queue_submit(oneshot)");
-            self.shared
-                .wait_for_fences(&[fence], true, u64::MAX)
-                .expect("wait_for_fences(oneshot)");
-
-            self.shared.destroy_fence(fence, None);
-            self.shared.destroy_command_pool(pool, None);
-        }
     }
 
     /// Index of the slot the *next* `acquire_frame` will use. Renderers
@@ -1020,9 +970,11 @@ impl Drop for VulkanContext {
             self.shared
                 .destroy_pipeline_cache(self.pipeline_cache, None);
 
+            for &semaphore in &self.render_finished {
+                self.shared.destroy_semaphore(semaphore, None);
+            }
             for frame in &self.frames {
                 self.shared.destroy_semaphore(frame.image_available, None);
-                self.shared.destroy_semaphore(frame.render_finished, None);
                 self.shared.destroy_fence(frame.in_flight, None);
                 self.shared.destroy_command_pool(frame.cmd_pool, None);
             }
@@ -1523,6 +1475,16 @@ fn guess_composite_alpha(
     }
 }
 
+fn present_semaphores(device: &Device, count: usize) -> Vec<vk::Semaphore> {
+    (0..count)
+        .map(|_| unsafe {
+            device
+                .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+                .expect("create presentation semaphore")
+        })
+        .collect()
+}
+
 fn create_frames(
     device: &Device,
     queue_family_index: u32,
@@ -1537,9 +1499,6 @@ fn create_frames(
 
         unsafe {
             let image_available = device
-                .create_semaphore(&semaphore_info, None)
-                .expect("create_semaphore");
-            let render_finished = device
                 .create_semaphore(&semaphore_info, None)
                 .expect("create_semaphore");
             let in_flight = device
@@ -1558,7 +1517,6 @@ fn create_frames(
 
             FrameSync {
                 image_available,
-                render_finished,
                 in_flight,
                 cmd_pool,
                 cmd_buffer,

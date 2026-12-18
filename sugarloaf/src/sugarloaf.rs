@@ -1055,6 +1055,7 @@ impl Sugarloaf<'_> {
             grid.prepare_vulkan(ctx, cmd, frame.slot);
         }
         self.text.prepare_vulkan(ctx, cmd, frame.slot);
+        self.renderer.prepare_vulkan_images(&frame);
 
         vkr::cmd_acquire_image_for_rendering(&device, cmd, frame.image);
 

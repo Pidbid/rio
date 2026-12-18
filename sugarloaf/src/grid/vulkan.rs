@@ -523,10 +523,7 @@ fn allocate_atlas_page_image(shared: &Arc<VkShared>, format: vk::Format) -> Vulk
     }
 }
 
-/// Build, submit, and wait on a one-shot command buffer. Inline
-/// equivalent of `VulkanContext::submit_oneshot` for callers that
-/// only hold an `Arc<VkShared>` plus the queue handles — used by
-/// `make_page` to do each new page's initial layout transition.
+/// Submit and wait for a new atlas page's initial layout transition.
 fn submit_inline_oneshot(
     shared: &Arc<VkShared>,
     queue: vk::Queue,

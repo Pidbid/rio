@@ -716,14 +716,6 @@ impl MetalRenderer {
 }
 
 /// Backend-agnostic per-image GPU texture.
-/// Dropped when removed from the map → GPU memory freed immediately.
-///
-/// The Vulkan variant carries an inline `VulkanImageTexture`
-/// (image + view + memory + per-image descriptor pool/set) which is
-/// larger than the other variants. Boxing it would buy nothing —
-/// each entry is constructed once, lives until eviction, and is
-/// only stored in the per-image map.
-#[allow(clippy::large_enum_variant)]
 enum ImageTexture {
     #[cfg(feature = "wgpu")]
     Wgpu {
@@ -736,7 +728,7 @@ enum ImageTexture {
     /// (the descriptor set's binding 0 is wired to the image view +
     /// shared sampler at upload time, so draw paths just bind it).
     #[cfg(target_os = "linux")]
-    Vulkan(vulkan::VulkanImageTexture),
+    Vulkan(vulkan::StagedTexture),
 }
 
 /// Per-image texture entry stored in the renderer.
@@ -1241,19 +1233,13 @@ impl Renderer {
             if matches!(&context.inner, crate::context::ContextType::Cpu(_)) {
                 continue;
             }
-            // Vulkan: synchronous one-shot upload via the renderer's
-            // descriptor-set layout + sampler. The submit-and-wait
-            // is fine here — kitty placements come in bursts (a
-            // single image transmit, then many placements), and the
-            // upload is the cost we'd pay regardless. Move to a
-            // deferred per-frame pattern later if profiling shows
-            // image-heavy workloads stall.
+            // Stage the pixels now; the first frame drawing them records the copy.
             #[cfg(target_os = "linux")]
             if let crate::context::ContextType::Vulkan(vk_ctx) = &context.inner {
                 let RendererType::Vulkan(brush) = &self.brush_type else {
                     continue;
                 };
-                let texture = vulkan::VulkanImageTexture::upload_rgba(
+                let texture = vulkan::StagedTexture::new(
                     vk_ctx,
                     pixels,
                     width,
@@ -2431,12 +2417,7 @@ impl Renderer {
         }
     }
 
-    /// Synchronously upload a background image into a Vulkan texture
-    /// and descriptor set. Called from the prepare path when the
-    /// user calls `Sugarloaf::set_background_image`. The
-    /// submit-and-wait is acceptable for one-shot uploads
-    /// (config-load time); kitty per-frame images take a different
-    /// deferred path.
+    /// Backgrounds share the same frame lifetime as terminal graphics.
     #[cfg(target_os = "linux")]
     fn upload_background_image_vulkan(
         &mut self,
@@ -2449,7 +2430,7 @@ impl Renderer {
         let RendererType::Vulkan(brush) = &self.brush_type else {
             return;
         };
-        let texture = vulkan::VulkanImageTexture::upload_rgba(
+        let texture = vulkan::StagedTexture::new(
             ctx,
             &pixels.pixels,
             pixels.width,
@@ -2463,6 +2444,34 @@ impl Renderer {
             bytes: (pixels.width as usize) * (pixels.height as usize) * 4,
             last_used: 0,
         });
+    }
+
+    /// Called after acquire_frame waited on the slot's fence and before
+    /// dynamic rendering. A skipped frame must not consume pending uploads.
+    #[cfg(target_os = "linux")]
+    #[allow(irrefutable_let_patterns)]
+    pub(crate) fn prepare_vulkan_images(
+        &mut self,
+        frame: &crate::context::vulkan::VulkanFrame,
+    ) {
+        let RendererType::Vulkan(brush) = &mut self.brush_type else {
+            return;
+        };
+        let images = &mut brush.frame_images[frame.slot];
+        images.retire();
+        let mut prepare = |entry: &mut ImageTextureEntry| {
+            if let ImageTexture::Vulkan(tex) = &mut entry.gpu {
+                images.prepare(frame.cmd_buffer, tex);
+            }
+        };
+        if let Some(bg) = &mut self.background_image_texture {
+            prepare(bg);
+        }
+        for draw in &self.image_draws {
+            if let Some(entry) = self.image_textures.get_mut(&draw.image_id) {
+                prepare(entry);
+            }
+        }
     }
 
     /// Record sugarloaf's own draws inside the active dynamic-rendering
@@ -2507,7 +2516,7 @@ impl Renderer {
             .filter_map(|d| {
                 let entry = self.image_textures.get(&d.image_id)?;
                 if let ImageTexture::Vulkan(tex) = &entry.gpu {
-                    Some((tex.descriptor_set, d.instance))
+                    Some((tex.texture.descriptor_set, d.instance))
                 } else {
                     None
                 }
@@ -2520,7 +2529,7 @@ impl Renderer {
             .filter_map(|d| {
                 let entry = self.image_textures.get(&d.image_id)?;
                 if let ImageTexture::Vulkan(tex) = &entry.gpu {
-                    Some((tex.descriptor_set, d.instance))
+                    Some((tex.texture.descriptor_set, d.instance))
                 } else {
                     None
                 }
@@ -2534,15 +2543,16 @@ impl Renderer {
                         cmd,
                         slot,
                         viewport,
-                        tex.descriptor_set,
+                        tex.texture.descriptor_set,
                     );
                 }
             }
 
-            brush.render_image_overlays(cmd, slot, viewport, &below);
+            let total = below.len() + above.len();
+            brush.render_image_overlays(cmd, slot, viewport, &below, 0, total);
             brush.render_quads(cmd, slot, viewport, &self.instances);
             brush.render_geometry(cmd, slot, viewport, &self.vertices);
-            brush.render_image_overlays(cmd, slot, viewport, &above);
+            brush.render_image_overlays(cmd, slot, viewport, &above, below.len(), total);
             brush.draw_bootstrap(cmd);
         }
     }
