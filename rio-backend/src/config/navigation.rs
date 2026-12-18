@@ -14,12 +14,14 @@ pub fn default_hide_if_single() -> bool {
     cfg!(target_os = "macos")
 }
 
+const MAX_TAB_WIDTH: f32 = 360.0;
+
 #[inline]
 pub fn default_max_tab_width() -> f32 {
-    240.0
+    MAX_TAB_WIDTH
 }
 
-/// Clamp `max_tab_width` to `[80.0, 280.0]`.
+/// Clamp `max_tab_width` to `[80.0, 360.0]`.
 ///
 /// Below the lower bound the close button and title no longer fit.
 #[inline]
@@ -27,7 +29,7 @@ pub fn clamp_max_tab_width(v: f32) -> f32 {
     if !v.is_finite() {
         return default_max_tab_width();
     }
-    v.clamp(80.0, 280.0)
+    v.clamp(80.0, MAX_TAB_WIDTH)
 }
 
 /// Clamp `unfocused_split_opacity` to `[0.15, 1.0]`.
@@ -175,7 +177,7 @@ pub struct Navigation {
     pub unfocused_split_fill: Option<ColorArray>,
     /// Maximum width of a tab in logical pixels. Tabs shrink below
     /// this as more open; the cap only limits how wide a tab grows
-    /// when few are open. Clamped to `[80.0, 280.0]` at load time.
+    /// when few are open. Clamped to `[80.0, 360.0]` at load time.
     #[serde(default = "default_max_tab_width", rename = "max-tab-width")]
     pub max_tab_width: f32,
 }

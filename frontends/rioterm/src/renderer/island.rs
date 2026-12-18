@@ -16,7 +16,7 @@ use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
-pub const ISLAND_HEIGHT: f32 = 38.0;
+pub const ISLAND_HEIGHT: f32 = 48.0;
 const PROGRESS_BAR_HEIGHT: f32 = 3.0;
 
 /// A bar with no report for this long is dismissed.
@@ -27,7 +27,7 @@ const PROGRESS_BOUNCE_MS: u128 = 1200;
 const PROGRESS_BOUNCE_LEN: f32 = 25.0;
 /// How long the bar takes to ease into a new length or position.
 const PROGRESS_EASE_SECS: f32 = 0.2;
-const TITLE_FONT_SIZE: f32 = 12.0;
+const TITLE_FONT_SIZE: f32 = 16.0;
 
 const TAB_PADDING_X: f32 = 27.0;
 const TAB_GAP: f32 = 6.0;
